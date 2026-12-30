@@ -23,7 +23,8 @@ ROOT = Path(__file__).resolve().parent.parent
 CLIENT = ROOT / "client"
 LOCK = threading.Lock()
 STATE = {
-    "connected": False, "mode": "cw", "status": "DIAM", "distance_cm": None,
+    "connected": False, "mode": "cw", "status": "DIAM", "active": False,
+    "zone": None, "dominant_peak": None, "distance_cm": None,
     "spectrum": [], "sample_rate": 48000, "updated": 0, "level": 0,
     "level_dbfs": -160.0, "peak": 0.0, "packet_id": 0,
     "noise_floor": None, "shift_hz": 0.0, "doppler_shift": 0.0,
@@ -39,10 +40,7 @@ STATE = {
 MULTI_ECHO_BANDWIDTH_HZ = 1200.0
 DOPPLER_THRESHOLD_HZ = 0.06
 EMA_ALPHA = 0.25
-MAX_TARGETS = 3
-TARGET_MIN_SPACING_HZ = 1000.0
 TARGET_EMA_ALPHA = 0.25
-HARMONIC_TOLERANCE = 0.10
 
 def json_safe(value):
     """Convert NumPy containers/scalars to JSON-native values recursively."""
@@ -121,9 +119,8 @@ def process_frame(body):
         baseline_db_profile = STATE["baseline_db"]
         baseline_mode = STATE["baseline_filter_mode"]
         baseline_carrier = STATE["baseline_carrier_hz"]
-        previous_targets = list(STATE["targets"])
-        previous_target_seen = dict(STATE["target_last_seen"])
-        previous_snr = float(STATE["snr_db"])
+        previous_active = bool(STATE["active"])
+        previous_distance = STATE["distance_cm"]
         previous_shift = float(STATE["shift_hz"]) if STATE["carrier_hz"] == carrier_hz else 0.0
         previous_peak_freq = STATE["peak_freq_hz"]
         baseline_shift = float(STATE["baseline_shift_hz"])
@@ -144,7 +141,6 @@ def process_frame(body):
     scan_freqs = fft_freqs[scan_mask]
     scan_amplitudes = fft_amplitude[scan_mask]
 
-    # Empty-room calibration is interpolated onto this frame's FFT grid.
     baseline_valid = (baseline_spectrum is not None and len(baseline_freqs) > 1
                       and baseline_mode == filter_mode
                       and (filter_mode != "multi_echo" or baseline_carrier == carrier_hz))
@@ -159,151 +155,71 @@ def process_frame(body):
         baseline_db_curve = np.full(scan_amplitudes.size, -200.0)
         residual = scan_amplitudes.copy()
 
-    is_multi_echo = filter_mode == "multi_echo"
-    snr_threshold_db = 2.5 if is_multi_echo else 9.0
-    prominence_threshold_db = 0.0
-    max_targets = 2 if is_multi_echo else MAX_TARGETS
-    min_peak_spacing_hz = 250.0 if is_multi_echo else 1.0
     noise_floor = 1e-7
     peak_indices = np.asarray([], dtype=int)
-    peak_prominences = {}
-    if residual.size > 0:
+    if baseline_valid and residual.size > 0:
         median = float(np.median(residual))
         mad = float(np.median(np.abs(residual - median)))
         noise_floor = max(median + 4.0 * max(mad, 1e-9), median * 2.5, 1e-7)
-        # Apply per-bin SNR and prominence below; a broadband threshold here
-        # would hide valid mode-specific candidates when the baseline varies.
-        height_threshold = 1e-7
-        peak_prominence_floor = 1e-7
-        bin_hz = sr / samples.size
-        min_peak_distance = max(1, int(math.ceil(min_peak_spacing_hz / bin_hz)))
-        if baseline_valid:
-            peak_indices, properties = find_peaks(residual, height=height_threshold,
-                                                   prominence=peak_prominence_floor,
-                                                   distance=min_peak_distance)
-            peak_prominences = {int(idx): float(prominence)
-                                for idx, prominence in zip(peak_indices, properties.get("prominences", []))}
+        peak_indices, _ = find_peaks(residual, height=1e-7, prominence=1e-7, distance=1)
 
-    if peak_indices.size > 0 and baseline_valid:
-        filtered_indices = []
-        for idx in peak_indices:
-            idx = int(idx)
-            amp = max(float(scan_amplitudes[idx]), 1e-10)
-            snr_db = 20.0 * math.log10(amp) - float(baseline_db_curve[idx])
-            prominence = peak_prominences.get(idx, 0.0)
-            local_floor = max(amp - prominence, float(baseline_curve[idx]), 1e-10)
-            prominence_db = 20.0 * math.log10(amp / local_floor)
-            if snr_db >= snr_threshold_db and prominence_db >= prominence_threshold_db:
-                filtered_indices.append(idx)
-        peak_indices = np.asarray(filtered_indices, dtype=int)
+    candidate = None
+    candidate_snr_db = 0.0
+    for peak_idx in peak_indices:
+        peak_idx = int(peak_idx)
+        amplitude = float(scan_amplitudes[peak_idx])
+        snr = 20.0 * math.log10(max(amplitude, 1e-10)) - float(baseline_db_curve[peak_idx])
+        if candidate is None or snr > candidate_snr_db:
+            candidate = peak_idx
+            candidate_snr_db = snr
 
-    # Rank by baseline-relative SNR, then merge nearby peaks and harmonics.
-    ranked_peaks = sorted(
-        (int(idx) for idx in peak_indices),
-        key=lambda idx: 20.0 * math.log10(max(float(scan_amplitudes[idx]), 1e-10)) -
-                        float(baseline_db_curve[idx]), reverse=True)
-    accepted_peaks = []
-    for peak_idx in ranked_peaks:
-        freq = float(scan_freqs[peak_idx])
-        clustered_with_existing = False
-        for stronger_idx in accepted_peaks:
-            stronger_freq = float(scan_freqs[stronger_idx])
-            if not is_multi_echo and abs(freq - stronger_freq) < 1800.0:
-                clustered_with_existing = True
-                break
-            lower_freq, higher_freq = sorted((freq, stronger_freq))
-            for harmonic in (2, 3, 4, 5, 6):
-                expected = lower_freq * harmonic
-                if abs(higher_freq - expected) <= expected * HARMONIC_TOLERANCE:
-                    clustered_with_existing = True
-                    break
-            if clustered_with_existing:
-                break
-        if not clustered_with_existing:
-            accepted_peaks.append(peak_idx)
-        if len(accepted_peaks) >= max_targets:
-            break
-    peak_indices = np.asarray(accepted_peaks, dtype=int)
+    active = candidate is not None and candidate_snr_db >= 7.0
     targets = []
-    seen_at = time.time()
-    used_ids = set()
-    matched_previous_ids = set()
-    for index, peak_idx in enumerate(peak_indices, start=1):
-        freq = float(scan_freqs[peak_idx])
-        amp = float(scan_amplitudes[peak_idx])
-        snr_db = 20.0 * math.log10(max(amp, 1e-10)) - float(baseline_db_curve[peak_idx])
-        if snr_db < snr_threshold_db:
-            continue
-        amplitude_db = snr_db
-        raw_distance = 150.0 - 135.0 * min(1.0, max(0.0, (snr_db - snr_threshold_db) /
-                                                      (35.0 - snr_threshold_db)))
-        distance = raw_distance
-        old = min((target for target in previous_targets if target.get("id") not in matched_previous_ids),
-                  key=lambda target: abs(float(target.get("freq", freq)) - freq), default=None)
-        if old is not None and abs(float(old.get("freq", freq)) - freq) > TARGET_MIN_SPACING_HZ:
-            old = None
-        if old is not None:
-            matched_previous_ids.add(old["id"])
-        if old is not None and old.get("distance_cm") is not None:
-            distance = TARGET_EMA_ALPHA * raw_distance + (1.0 - TARGET_EMA_ALPHA) * float(old["distance_cm"])
-        angle = (360.0 * (freq - scan_low) / max(scan_high - scan_low, 1.0)) % 360.0
-        if old is not None:
-            old_angle = float(old.get("angle_deg", angle)) % 360.0
-            angle_delta = (angle - old_angle + 180.0) % 360.0 - 180.0
-            angle = (old_angle + TARGET_EMA_ALPHA * angle_delta) % 360.0
-        target_id = f"T{index}"
-        while target_id in used_ids:
-            target_id = f"T{index + len(used_ids)}"
-        used_ids.add(target_id)
-        targets.append({"id": target_id, "freq": round(freq, 1),
-                        "amplitude": round(amplitude_db, 1),
-                        "distance_cm": int(round(min(150.0, max(15.0, distance)))),
-                        "angle_deg": round(angle, 1)})
+    distance_cm = None
+    zone = None
+    dominant_freq = None
+    dominant_snr = candidate_snr_db if candidate is not None else 0.0
+    if active:
+        peak_idx = int(candidate)
+        dominant_freq = float(scan_freqs[peak_idx])
+        raw_distance = 150.0 - 135.0 * min(1.0, max(0.0, (dominant_snr - 7.0) / 28.0))
+        if previous_active and previous_distance is not None:
+            distance_cm = TARGET_EMA_ALPHA * raw_distance + (1.0 - TARGET_EMA_ALPHA) * float(previous_distance)
+        else:
+            distance_cm = raw_distance
+        distance_cm = round(min(150.0, max(15.0, distance_cm)), 1)
+        zone = "RED" if distance_cm <= 45.0 else "YELLOW" if distance_cm <= 90.0 else "GREEN"
+        angle = (360.0 * (dominant_freq - scan_low) / max(scan_high - scan_low, 1.0)) % 360.0
+        targets = [{"id": "T1", "freq": round(dominant_freq, 1),
+                    "amplitude": round(dominant_snr, 1), "snr_db": round(dominant_snr, 1),
+                    "distance_cm": distance_cm, "angle_deg": round(angle, 1), "zone": zone}]
 
-    current_ids = {target["id"] for target in targets}
-    for old in previous_targets:
-        old_id = old.get("id")
-        if (old_id not in current_ids and old_id not in matched_previous_ids
-                and seen_at - previous_target_seen.get(old_id, 0.0) <= 0.6):
-            targets.append(old)
-            current_ids.add(old_id)
-    target_last_seen = {target["id"]: seen_at for target in targets if target["id"] in used_ids}
-    target_last_seen.update({target["id"]: previous_target_seen[target["id"]]
-                             for target in targets if target["id"] not in used_ids
-                             and target["id"] in previous_target_seen})
-    strongest_snr = max((float(target["amplitude"]) for target in targets
-                         if target["id"] in used_ids), default=0.0)
-    nearest_distance = min((target["distance_cm"] for target in targets), default=None)
-
-    shift_raw = 0.0
-    motion = "DIAM"
-    shift = 0.0
-    strongest_freq = None
-    fresh_targets = [target for target in targets if target["id"] in used_ids]
-    if fresh_targets:
-        strongest_target = max(fresh_targets, key=lambda target: target["amplitude"])
-        strongest_freq = float(strongest_target["freq"])
-    elif scan_freqs.size > 0:
-        strongest_idx = int(np.argmax(scan_amplitudes))
-        strongest_freq = float(scan_freqs[strongest_idx])
-    if strongest_freq is not None and scan_freqs.size > 0:
-        strongest_idx = int(np.argmin(np.abs(scan_freqs - strongest_freq)))
-        fractional_bin = 0.0
-        if 0 < strongest_idx < scan_amplitudes.size - 1:
-            peak_logs = np.log(np.maximum(scan_amplitudes[strongest_idx - 1:strongest_idx + 2], 1e-12))
+    raw_peak_freq = None
+    if scan_freqs.size > 0:
+        raw_peak_idx = int(np.argmax(scan_amplitudes))
+        raw_peak_freq = float(scan_freqs[raw_peak_idx])
+        if 0 < raw_peak_idx < scan_amplitudes.size - 1:
+            peak_logs = np.log(np.maximum(scan_amplitudes[raw_peak_idx - 1:raw_peak_idx + 2], 1e-12))
             denominator = float(peak_logs[0] - 2.0 * peak_logs[1] + peak_logs[2])
             if abs(denominator) > 1e-12:
                 fractional_bin = float(np.clip(0.5 * (peak_logs[0] - peak_logs[2]) / denominator, -1.0, 1.0))
-        strongest_freq = float(scan_freqs[strongest_idx] + fractional_bin * (sr / samples.size))
+                raw_peak_freq += fractional_bin * (sr / samples.size)
+
+    shift_raw = 0.0
+    tracked_peak_freq = dominant_freq if active else raw_peak_freq
+    if tracked_peak_freq is not None:
         if filter_mode == "multi_echo":
-            shift_raw = strongest_freq - carrier_hz - baseline_shift
+            shift_raw = tracked_peak_freq - carrier_hz - baseline_shift
         elif previous_peak_freq is not None:
-            shift_raw = strongest_freq - float(previous_peak_freq)
-        shift = EMA_ALPHA * shift_raw + (1.0 - EMA_ALPHA) * previous_shift
-        snr_delta = strongest_snr - previous_snr
-        if targets and (snr_delta > 2.5 or shift > DOPPLER_THRESHOLD_HZ):
+            shift_raw = tracked_peak_freq - float(previous_peak_freq)
+    shift = EMA_ALPHA * shift_raw + (1.0 - EMA_ALPHA) * previous_shift
+    motion = "DIAM"
+    if active:
+        distance_delta = (float(previous_distance) - float(distance_cm)
+                          if previous_active and previous_distance is not None else 0.0)
+        if shift > DOPPLER_THRESHOLD_HZ or distance_delta > 2.0:
             motion = "MENDEKAT"
-        elif targets and (snr_delta < -2.5 or shift < -DOPPLER_THRESHOLD_HZ):
+        elif shift < -DOPPLER_THRESHOLD_HZ or distance_delta < -2.0:
             motion = "MENJAUH"
 
     rms = float(np.sqrt(np.mean(samples * samples)))
@@ -313,13 +229,15 @@ def process_frame(body):
     display = np.interp(grid, scan_freqs, scan_amplitudes, left=0.0, right=0.0) if scan_freqs.size else np.zeros(256)
     display_peak = float(np.max(display)) if display.size else 0.0
     spectrum = [float(value) for value in (display / display_peak).tolist()] if display_peak > 0 else [0.0] * 256
+
     with LOCK:
         if STATE["filter_mode"] != filter_mode:
             return
-        STATE.update(connected=True, mode=mode, carrier_hz=carrier_hz,
-                     targets=targets, target_last_seen=target_last_seen,
-                     snr_db=round(strongest_snr, 1), distance_cm=nearest_distance, spectrum=spectrum,
-                     doppler_shift=round(shift, 2), peak_freq_hz=strongest_freq,
+        STATE.update(connected=True, mode=mode, carrier_hz=carrier_hz, active=active,
+                     status=motion, zone=zone, dominant_peak=tracked_peak_freq,
+                     targets=targets, target_last_seen={}, snr_db=round(dominant_snr, 1),
+                     distance_cm=distance_cm, spectrum=spectrum,
+                     doppler_shift=round(shift, 2), peak_freq_hz=tracked_peak_freq,
                      scan_freqs=[float(value) for value in scan_freqs.tolist()],
                      scan_amplitudes=[float(value) for value in scan_amplitudes.tolist()],
                      sample_rate=sr, updated=time.time(), level=rms,
@@ -331,12 +249,13 @@ def process_frame(body):
         history.append(([float(value) for value in scan_freqs.tolist()],
                         [float(value) for value in scan_amplitudes.tolist()]))
         STATE["spectrum_history"] = history[-10:]
+
 RADAR = r'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Acoustic Sonar Radar</title><style>
-*{box-sizing:border-box}body{margin:0;background:#04120f;color:#a5ffd4;font:15px ui-monospace,monospace}header{padding:18px 24px;border-bottom:1px solid #175a40;display:flex;justify-content:space-between;align-items:center}h1{font-size:20px;letter-spacing:2px;margin:0;color:#58ffae}.tag{color:#56a981}.layout{display:grid;grid-template-columns:minmax(320px,1.25fr) minmax(300px,1fr);gap:16px;padding:16px}.panel{background:#071a16;border:1px solid #175a40;border-radius:8px;padding:16px;box-shadow:0 0 25px #00ff6b0b}.panel h2{font-size:13px;letter-spacing:1.5px;margin:0 0 14px;color:#70dba9}.radar{height:min(58vh,520px);min-height:320px;display:grid;place-items:center;position:relative;overflow:hidden}.radar canvas{width:min(100%,520px);height:100%}.readouts{display:grid;grid-template-columns:1fr 1fr;gap:12px}.value{font-size:28px;color:#fff;margin-top:8px}.small{font-size:12px;color:#68ab8a}.bar{height:14px;border:1px solid #267654;background:#0a221a;margin:14px 0;position:relative}.bar span{display:block;height:100%;width:0;background:#33fa8a;transition:width .2s}.spectrum{height:180px;width:100%;display:block;background:#04100d;border:1px solid #174833}.button{background:#0a2c20;border:1px solid #33bb78;color:#9afac8;padding:10px 14px;cursor:pointer;border-radius:4px}.button:hover{background:#124b33}.status{font-weight:bold;color:#54ffa8}.target-count{color:#5dffab;font-size:12px;letter-spacing:1px;margin:0 0 10px}.scan-control{display:flex;flex-direction:column;gap:6px;margin:6px 0 14px;color:#68ab8a;font-size:10px;letter-spacing:1px}.scan-control select{background:#061812;color:#a5ffd4;border:1px solid #1b6542;border-radius:4px;padding:8px;font:11px ui-monospace,monospace}.diag{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:14px 0}.diagbox{border:1px solid #174833;background:#04130f;padding:10px;border-radius:4px}.diaglabel{font-size:10px;color:#68ab8a;letter-spacing:1px}.diagvalue{font-size:17px;color:#e2fff0;margin-top:5px}.packet{display:flex;align-items:center;gap:8px;color:#72b996;font-size:12px}.packet-dot{width:9px;height:9px;border-radius:50%;background:#375447}.packet.received .packet-dot{background:#4dff9f;box-shadow:0 0 12px #4dff9f;animation:packetflash .5s ease-out}@keyframes packetflash{0%{transform:scale(.7);opacity:.4}45%{transform:scale(1.7);opacity:1}100%{transform:scale(1);opacity:1}}@media(max-width:760px){.layout{grid-template-columns:1fr}.radar{height:340px}}
+*{box-sizing:border-box}body{margin:0;background:#04120f;color:#a5ffd4;font:15px ui-monospace,monospace}header{padding:18px 24px;border-bottom:1px solid #175a40;display:flex;justify-content:space-between;align-items:center}h1{font-size:20px;letter-spacing:2px;margin:0;color:#58ffae}.tag{color:#56a981}.layout{display:grid;grid-template-columns:minmax(320px,1.25fr) minmax(300px,1fr);gap:16px;padding:16px}.panel{background:#071a16;border:1px solid #175a40;border-radius:8px;padding:16px;box-shadow:0 0 25px #00ff6b0b}.panel h2{font-size:13px;letter-spacing:1.5px;margin:0 0 14px;color:#70dba9}.radar{height:min(68vh,620px);min-height:360px;display:grid;place-items:center;position:relative;overflow:hidden}.radar canvas{width:min(100%,520px);height:100%}.readouts{display:grid;grid-template-columns:1fr 1fr;gap:12px}.value{font-size:28px;color:#fff;margin-top:8px}.small{font-size:12px;color:#68ab8a}.bar{height:14px;border:1px solid #267654;background:#0a221a;margin:14px 0;position:relative}.bar span{display:block;height:100%;width:0;background:#33fa8a;transition:width .2s}.spectrum{height:180px;width:100%;display:block;background:#04100d;border:1px solid #174833}.button{background:#0a2c20;border:1px solid #33bb78;color:#9afac8;padding:10px 14px;cursor:pointer;border-radius:4px}.button:hover{background:#124b33}.status{font-weight:bold;color:#54ffa8}.target-count{color:#5dffab;font-size:12px;letter-spacing:1px;margin:0 0 10px}.scan-control{display:flex;flex-direction:column;gap:6px;margin:6px 0 14px;color:#68ab8a;font-size:10px;letter-spacing:1px}.scan-control select{background:#061812;color:#a5ffd4;border:1px solid #1b6542;border-radius:4px;padding:8px;font:11px ui-monospace,monospace}.diag{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:14px 0}.diagbox{border:1px solid #174833;background:#04130f;padding:10px;border-radius:4px}.diaglabel{font-size:10px;color:#68ab8a;letter-spacing:1px}.diagvalue{font-size:17px;color:#e2fff0;margin-top:5px}.packet{display:flex;align-items:center;gap:8px;color:#72b996;font-size:12px}.packet-dot{width:9px;height:9px;border-radius:50%;background:#375447}.packet.received .packet-dot{background:#4dff9f;box-shadow:0 0 12px #4dff9f;animation:packetflash .5s ease-out}@keyframes packetflash{0%{transform:scale(.7);opacity:.4}45%{transform:scale(1.7);opacity:1}100%{transform:scale(1);opacity:1}}@media(max-width:760px){.layout{grid-template-columns:1fr}.radar{height:380px}}
 </style></head><body><header><h1>◉ ACOUSTIC SONAR / DOPPLER</h1><span class="tag" id="link">MENUNGGU TRANSMITTER</span></header><main class="layout"><section class="panel"><h2>LIVE FULL 360° PPI RADAR · 15–150 CM</h2><div class="target-count" id="targetCount">ACTIVE TARGETS: 0</div><div class="packet" id="packet"><span class="packet-dot"></span><span>Live Data Packet Received: menunggu data</span></div><div class="diag"><div class="diagbox"><div class="diaglabel">MIC RMS LEVEL</div><div class="diagvalue" id="dbfs">— dBFS</div></div><div class="diagbox"><div class="diaglabel">RAW PEAK AMPLITUDE</div><div class="diagvalue" id="peak">—</div></div></div><div class="small" id="echo">Baseline belum dikalibrasi</div><div class="radar"><canvas id="radar"></canvas></div><div class="bar"><span id="bar"></span></div><div class="small">Jarak relatif: <b id="distance">—</b> &nbsp; | &nbsp; Mode: <b id="mode">—</b></div></section><section><div class="panel"><h2>GERAKAN / DOPPLER</h2><div class="scan-control"><label for="filterMode">MODE FILTER</label><select id="filterMode"><option value="multi_echo">Multi-Echo Sonar · carrier ±1200 Hz</option><option value="multi_source">Multi-Source Acoustic Radar · 300–19000 Hz</option></select></div><div class="readouts"><div><div class="small">STATUS</div><div class="value status" id="motion">DIAM</div></div><div><div class="small">SHIFT</div><div class="value" id="shift">0 Hz</div></div></div><p class="small">CW carrier pilihan · status dihitung dari puncak spektrum penerimaan.</p><button class="button" id="cal">Kalibrasi Ruang Kosong / Noise Floor</button><span class="small" id="calmsg"></span></div><div class="panel" style="margin-top:16px"><h2>SPEKTRUM AUDIO REAL-TIME</h2><canvas id="spectrum" class="spectrum"></canvas></div><div class="panel" style="margin-top:16px"><span class="small">HIJAU · Diam &nbsp; MERAH · Mendekat &nbsp; KUNING/ORANYE · Menjauh</span></div></section></main><script>
-const $=id=>document.getElementById(id), c=$('radar'), g=c.getContext('2d');let trail=new Map();function draw(targets=[],motion='DIAM'){let r=c.getBoundingClientRect(),w=r.width,h=r.height;if(!w||!h)return;if(c.width!==w*devicePixelRatio||c.height!==h*devicePixelRatio){c.width=w*devicePixelRatio;c.height=h*devicePixelRatio}g.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);g.clearRect(0,0,w,h);let x=w/2,y=h/2,R=Math.min(w,h)*.405,now=Date.now();g.strokeStyle='#155638';g.lineWidth=1;for(let cm=30;cm<=150;cm+=30){let rr=R*cm/150;g.beginPath();g.arc(x,y,rr,0,Math.PI*2);g.stroke();g.fillStyle='#4c9c72';g.font='10px monospace';g.fillText(cm+'cm',x+5,y-rr+12)}g.strokeStyle='#28724c';g.beginPath();g.moveTo(x-R,y);g.lineTo(x+R,y);g.moveTo(x,y-R);g.lineTo(x,y+R);g.stroke();g.fillStyle='#77c99a';g.font='11px monospace';g.textAlign='center';g.fillText('0°',x,y-R-7);g.textAlign='left';g.fillText('90°',x+R+5,y+4);g.textAlign='center';g.fillText('180°',x,y+R+16);g.textAlign='right';g.fillText('270°',x-R-5,y+4);g.textAlign='left';let sweep=(now/1800*Math.PI*2-Math.PI/2)%(Math.PI*2),trailStart=sweep-.48,ex=x+R*Math.cos(sweep),ey=y+R*Math.sin(sweep),gr=g.createLinearGradient(x,y,ex,ey);gr.addColorStop(0,'#00ff8877');gr.addColorStop(1,'#00ff8800');g.fillStyle=gr;g.beginPath();g.moveTo(x,y);g.arc(x,y,R,trailStart,sweep);g.closePath();g.fill();g.strokeStyle='#29ff9c';g.lineWidth=1.5;g.beginPath();g.moveTo(x,y);g.lineTo(ex,ey);g.stroke();for(const t of targets)trail.set(t.id,{target:t,seen:now,lastSweep:trail.get(t.id)?.lastSweep||0});for(const [id,item] of trail){if(now-item.seen>150){trail.delete(id);continue}let angle=((Number(item.target.angle_deg)||0)%360+360)%360,theta=(angle-90)*Math.PI/180,diff=Math.abs(Math.atan2(Math.sin(sweep-theta),Math.cos(sweep-theta)));if(diff<.075)item.lastSweep=now;let glow=item.lastSweep?Math.exp(-(now-item.lastSweep)/650):0,alpha=item.seen===now?Math.max(.55,glow):glow;if(alpha<.04)continue;let dist=Number(item.target.distance_cm),rad=R*Math.max(.08,Math.min(1,dist/150)),px=x+rad*Math.cos(theta),py=y+rad*Math.sin(theta),col=motion==='MENDEKAT'?'#ff3745':motion==='MENJAUH'?'#ffb347':'#54ffac';g.globalAlpha=alpha;g.fillStyle=col;g.shadowColor=col;g.shadowBlur=12+glow*10;g.beginPath();g.arc(px,py,4+glow*2,0,Math.PI*2);g.fill();g.shadowBlur=0;g.font='10px monospace';g.fillStyle='#c9ffe2';g.fillText(id+' · '+dist+'cm',px+7,py-5);g.globalAlpha=1}}
+const $=id=>document.getElementById(id), c=$('radar'), g=c.getContext('2d');let lastSweepHit=0;function draw(targets=[],motion='DIAM'){let r=c.getBoundingClientRect(),w=r.width,h=r.height;if(!w||!h)return;if(c.width!==w*devicePixelRatio||c.height!==h*devicePixelRatio){c.width=w*devicePixelRatio;c.height=h*devicePixelRatio}g.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);g.clearRect(0,0,w,h);let x=w/2,y=h/2,R=Math.min(w,h)*.405,now=Date.now();for(let cm=30;cm<=150;cm+=30){let rr=R*cm/150;g.strokeStyle=cm===150?'#00ff6640':'#155638';g.lineWidth=cm===150?2:1;g.beginPath();g.arc(x,y,rr,0,Math.PI*2);g.stroke();g.fillStyle='#4c9c72';g.font='10px monospace';g.fillText(cm+'cm',x+5,y-rr+12)}for(const mark of [{cm:45,color:'#ff3b304d'},{cm:90,color:'#ffcc004d'}]){g.strokeStyle=mark.color;g.lineWidth=2;g.beginPath();g.arc(x,y,R*mark.cm/150,0,Math.PI*2);g.stroke()}g.strokeStyle='#28724c';g.lineWidth=1;g.beginPath();g.moveTo(x-R,y);g.lineTo(x+R,y);g.moveTo(x,y-R);g.lineTo(x,y+R);g.stroke();g.fillStyle='#77c99a';g.font='11px monospace';g.textAlign='center';g.fillText('0°',x,y-R-7);g.textAlign='left';g.fillText('90°',x+R+5,y+4);g.textAlign='center';g.fillText('180°',x,y+R+16);g.textAlign='right';g.fillText('270°',x-R-5,y+4);g.textAlign='left';let sweep=(now/1800*Math.PI*2-Math.PI/2)%(Math.PI*2),trailStart=sweep-.48,ex=x+R*Math.cos(sweep),ey=y+R*Math.sin(sweep),gr=g.createLinearGradient(x,y,ex,ey);gr.addColorStop(0,'#00ff8877');gr.addColorStop(1,'#00ff8800');g.fillStyle=gr;g.beginPath();g.moveTo(x,y);g.arc(x,y,R,trailStart,sweep);g.closePath();g.fill();g.strokeStyle='#29ff9c';g.lineWidth=1.5;g.beginPath();g.moveTo(x,y);g.lineTo(ex,ey);g.stroke();const t=targets[0];if(!t)return;let angle=((Number(t.angle_deg)||0)%360+360)%360,theta=(angle-90)*Math.PI/180,dist=Number(t.distance_cm),rad=R*Math.max(.08,Math.min(1,dist/150)),px=x+rad*Math.cos(theta),py=y+rad*Math.sin(theta),zone=t.zone||(dist<=45?'RED':dist<=90?'YELLOW':'GREEN'),col=zone==='RED'?'#ff3b30':zone==='YELLOW'?'#ffcc00':'#00ff66',diff=Math.abs(Math.atan2(Math.sin(sweep-theta),Math.cos(sweep-theta)));if(diff<.075)lastSweepHit=now;let glow=lastSweepHit?Math.exp(-(now-lastSweepHit)/700):0;g.globalAlpha=.78+glow*.22;g.fillStyle=col;g.shadowColor=col;g.shadowBlur=14+glow*16;g.beginPath();g.arc(px,py,5+glow*2,0,Math.PI*2);g.fill();g.shadowBlur=0;g.font='bold 11px monospace';g.fillStyle=col;g.fillText('T1 · '+dist.toFixed(1)+'cm',px+9,py-6);g.globalAlpha=1}
 function spec(a){let s=$('spectrum'),q=s.getContext('2d'),r=s.getBoundingClientRect();s.width=r.width*devicePixelRatio;s.height=r.height*devicePixelRatio;q.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);q.clearRect(0,0,r.width,r.height);q.strokeStyle='#2aff91';q.lineWidth=2;q.beginPath();a.forEach((v,i)=>{let xx=i*r.width/Math.max(a.length-1,1), yy=r.height*(1-v*.92);i?q.lineTo(xx,yy):q.moveTo(xx,yy)});q.stroke();q.strokeStyle='#164731';for(let i=1;i<4;i++){q.beginPath();q.moveTo(0,r.height*i/4);q.lineTo(r.width,r.height*i/4);q.stroke()}}
-$('filterMode').addEventListener('change',async()=>{try{let r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filterMode:$('filterMode').value})});if(!r.ok)throw new Error((await r.json()).error||`HTTP ${r.status}`)}catch(e){$('calmsg').textContent='Mode gagal diubah: '+e.message}});let lastPacket=0;async function poll(){try{let d=await(await fetch('/api/state')).json(),on=d.connected&&Date.now()/1000-d.updated<2;$('link').textContent=on?'TRANSMITTER TERHUBUNG':'MENUNGGU TRANSMITTER';$('link').style.color=on?'#55ffa8':'#ffbd54';if(document.activeElement!==$('filterMode'))$('filterMode').value=d.filter_mode||'multi_echo';if(d.packet_id&&d.packet_id!==lastPacket){lastPacket=d.packet_id;let p=$('packet');p.classList.remove('received');void p.offsetWidth;p.classList.add('received');p.querySelector('span:last-child').textContent='Live Data Packet Received: #' + d.packet_id;$('dbfs').textContent=Number(d.level_dbfs).toFixed(1)+' dBFS';$('peak').textContent=Number(d.peak).toFixed(5)+' FS'}$('motion').textContent=d.status;$('motion').style.color=d.status==='MENDEKAT'?'#ff3745':d.status==='MENJAUH'?'#ffb347':'#54ffa8';let dopplerShift=Number(d.doppler_shift??d.shift_hz??0);$('shift').textContent=(dopplerShift>0?'+':'')+dopplerShift.toFixed(2)+' Hz';$('mode').textContent=d.mode==='chirp'?'CHIRP':'CW';let targets=d.targets||[],dist=d.distance_cm;$('targetCount').textContent='ACTIVE TARGETS: '+targets.length;$('distance').textContent=dist==null?'—':dist+' cm';$('echo').textContent=!d.baseline_ready?'Baseline belum dikalibrasi':(d.baseline_filter_mode!==d.filter_mode||(d.filter_mode==='multi_echo'&&d.baseline_carrier_hz!==d.carrier_hz))?'Mode/carrier berubah · kalibrasi ulang':'Baseline aktif · SNR '+Number(d.snr_db||0).toFixed(1)+' dB';let pct=dist==null?0:Math.max(0,Math.min(100,(150-dist)/135*100));$('bar').style.width=pct+'%';$('bar').style.background=dist<30?'#ff3745':dist<80?'#ffd447':'#38ff8c';spec(d.spectrum||[]);draw(targets,d.status)}catch(e){}setTimeout(poll,120)}poll();$('cal').onclick=async()=>{try{let r=await fetch('/api/calibrate',{method:'POST'}),data=await r.json();$('calmsg').textContent=data.message||data.error||`HTTP ${r.status}`}catch(e){$('calmsg').textContent='Kalibrasi gagal: '+e.message}setTimeout(()=>$('calmsg').textContent='',4000)};window.onresize=()=>draw([]);
+$('filterMode').addEventListener('change',async()=>{try{let r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filterMode:$('filterMode').value})});if(!r.ok)throw new Error((await r.json()).error||`HTTP ${r.status}`)}catch(e){$('calmsg').textContent='Mode gagal diubah: '+e.message}});let lastPacket=0;async function poll(){try{let d=await(await fetch('/api/state')).json(),on=d.connected&&Date.now()/1000-d.updated<2;$('link').textContent=on?'TRANSMITTER TERHUBUNG':'MENUNGGU TRANSMITTER';$('link').style.color=on?'#55ffa8':'#ffbd54';if(document.activeElement!==$('filterMode'))$('filterMode').value=d.filter_mode||'multi_echo';if(d.packet_id&&d.packet_id!==lastPacket){lastPacket=d.packet_id;let p=$('packet');p.classList.remove('received');void p.offsetWidth;p.classList.add('received');p.querySelector('span:last-child').textContent='Live Data Packet Received: #' + d.packet_id;$('dbfs').textContent=Number(d.level_dbfs).toFixed(1)+' dBFS';$('peak').textContent=Number(d.peak).toFixed(5)+' FS'}$('motion').textContent=d.status;$('motion').style.color=d.status==='MENDEKAT'?'#ff3745':d.status==='MENJAUH'?'#ffb347':'#54ffa8';let dopplerShift=Number(d.doppler_shift??d.shift_hz??0);$('shift').textContent=(dopplerShift>0?'+':'')+dopplerShift.toFixed(2)+' Hz';$('mode').textContent=d.mode==='chirp'?'CHIRP':'CW';let targets=d.active?(d.targets||[]).slice(0,1):[],dist=d.active?d.distance_cm:null;$('targetCount').textContent='ACTIVE TARGETS: '+(d.active?1:0);$('distance').textContent=dist==null?'—':dist+' cm';$('echo').textContent=!d.baseline_ready?'Baseline belum dikalibrasi':(d.baseline_filter_mode!==d.filter_mode||(d.filter_mode==='multi_echo'&&d.baseline_carrier_hz!==d.carrier_hz))?'Mode/carrier berubah · kalibrasi ulang':'Baseline aktif · SNR '+Number(d.snr_db||0).toFixed(1)+' dB';let pct=dist==null?0:Math.max(0,Math.min(100,(150-dist)/135*100));$('bar').style.width=pct+'%';$('bar').style.background=dist==null?'#174833':dist<=45?'#ff3b30':dist<=90?'#ffcc00':'#00ff66';spec(d.spectrum||[]);draw(targets,d.status)}catch(e){}setTimeout(poll,120)}poll();$('cal').onclick=async()=>{try{let r=await fetch('/api/calibrate',{method:'POST'}),data=await r.json();$('calmsg').textContent=data.message||data.error||`HTTP ${r.status}`}catch(e){$('calmsg').textContent='Kalibrasi gagal: '+e.message}setTimeout(()=>$('calmsg').textContent='',4000)};window.onresize=()=>draw([]);
 </script></body></html>'''
 
 class Handler(BaseHTTPRequestHandler):
@@ -394,6 +313,9 @@ class Handler(BaseHTTPRequestHandler):
                     STATE["peak_freq_hz"] = None
                     STATE["snr_db"] = 0.0
                     STATE["status"] = "DIAM"
+                    STATE["active"] = False
+                    STATE["zone"] = None
+                    STATE["dominant_peak"] = None
                     STATE["distance_cm"] = None
                     STATE["targets"] = []
                     STATE["target_last_seen"] = {}
@@ -418,6 +340,9 @@ class Handler(BaseHTTPRequestHandler):
                     STATE["shift_hz"] = 0.0
                     STATE["snr_db"] = 0.0
                     STATE["status"] = "DIAM"
+                    STATE["active"] = False
+                    STATE["zone"] = None
+                    STATE["dominant_peak"] = None
                 self._send(200, json.dumps({"ok":True,"filterMode":filter_mode})); return
             if self.path == "/api/audio_frame":
                 process_frame(data)
