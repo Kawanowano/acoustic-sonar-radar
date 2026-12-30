@@ -51,3 +51,7 @@ A zero-hardware wireless **Multi-Target Acoustic Sonar & Doppler Radar** transfo
    - Open `https://localhost:8080/radar` on your Laptop / PC browser.
    - Open the `https://192.168.x.x:8080/` URL printed in the terminal on Android Chrome, accept the self-signed certificate warning, set media volume to ~80%, and tap **Start Sonar**.
    - Keep the area clear and click **Kalibrasi Ruang Kosong / Noise Floor** on the radar dashboard.
+
+### Catatan Pemetaan 360 Derajat (360-Degree Mapping Note)
+- **ID:** Mikrofon menangkap suara 360 derajat (omnidirectional), namun sudut posisi di layar radar dipetakan dari distribusi frekuensi (spectral mapping), bukan arah fisik multi-mikrofon.
+- **EN:** The smartphone mic captures audio omnidirectionally (360 degrees), while radar azimuth angles are mapped from frequency distribution rather than physical multi-mic beamforming.
